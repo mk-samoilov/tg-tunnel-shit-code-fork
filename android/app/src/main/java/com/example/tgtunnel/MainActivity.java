@@ -446,7 +446,11 @@ public final class MainActivity extends Activity {
             if(current.isEmpty()){Toast.makeText(this,"Сначала запустите службу",Toast.LENGTH_SHORT).show();return;}
             dialog.dismiss();web.evaluateJavascript("window.openXray()",null);
         });
-        LinearLayout notificationRow=settingsRow("Расширенное уведомление","Кнопки TG, VPN и выхода в уведомлении службы. Если Android разрешит смахнуть панель, служба восстановит её по сигналу системы.");
+        CheckBox hidePanel=checkbox("Не показывать панель lanNet",modePrefs.getBoolean(TunnelService.HIDE_PANEL,false));
+        c.addView(hidePanel);
+        c.addView(text("При активном подключении Android требует уведомление. Его можно отключить в системном канале «Фоновая служба».",14,MUTED,false));
+        hidePanel.setOnCheckedChangeListener((b,on)->modePrefs.edit().putBoolean(TunnelService.HIDE_PANEL,on).apply());
+        LinearLayout notificationRow=settingsRow("Расширенное уведомление","Самолёт — TG, щит — VPN, минус — «Скрыть», стрелка — выход. «Скрыть» действует до следующего включения TG или VPN.");
         Switch notification=settingsSwitch(modePrefs.getBoolean("rich_notification",true));notificationRow.addView(notification);addSettingsRow(c,notificationRow);notificationRow.setOnClickListener(v->notification.toggle());notification.setOnCheckedChangeListener((b,on)->modePrefs.edit().putBoolean("rich_notification",on).apply());
         LinearLayout pin=settingsRow("Добавить плитку lanNet","Плитка показывает состояние VPN и TG и открывает управление. Она остаётся после очистки уведомлений.");
         pin.addView(text("＋",24,updateAccent(),true));

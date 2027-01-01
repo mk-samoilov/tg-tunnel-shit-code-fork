@@ -4,7 +4,8 @@ import android.app.*;
 import android.content.*;
 import android.os.*;
 import android.net.*;
-import android.widget.RemoteViews;
+import android.media.session.MediaSession;
+import android.graphics.drawable.Icon;
 import java.net.*;
 import java.util.*;
 import java.security.SecureRandom;
@@ -13,6 +14,27 @@ import java.util.concurrent.Executors;
 import mobile.Mobile;
 
 public final class TunnelService extends VpnService {
+    static final String HIDE_PANEL="hide_panel";
+    private static final String BACKGROUND="tunnel_background";
+    private final PanelVisibility visibility=new PanelVisibility();
+    private static final int PANEL_ID=1, BACKGROUND_ID=2;
+    private int foregroundId;
+    private MediaSession panelSession;
+
+    // Keep playback state unset. This service owns no audio or transport controls.
+    private void releasePanelSession(){
+        if(panelSession!=null){
+            panelSession.release();
+            panelSession=null;
+        }
+    }
+
+    private Notification.Action panelButton(int icon,String label,PendingIntent action){
+        return new Notification.Action.Builder(Icon.createWithResource(this,icon),label,action).build();
+    }
+
+    private boolean statusKnown;
+    private int generation;
     private static final String CHANNEL = "tunnel";
     static final String START="com.example.tgtunnel.START", STOP="com.example.tgtunnel.STOP", EXIT="com.example.tgtunnel.EXIT", SELECT="com.example.tgtunnel.SELECT", RESTORE="com.example.tgtunnel.RESTORE";
     static final String START_TG="com.example.tgtunnel.START_TG",STOP_TG="com.example.tgtunnel.STOP_TG",START_VPN="com.example.tgtunnel.START_VPN",STOP_VPN="com.example.tgtunnel.STOP_VPN",REQUEST_VPN="com.example.tgtunnel.REQUEST_VPN";
@@ -32,27 +54,23 @@ public final class TunnelService extends VpnService {
     private final Handler ui=new Handler(Looper.getMainLooper());
     private String previous="";
     private final Runnable tick=new Runnable(){public void run(){if(destroyed)return;pollStatus();refresh();ui.postDelayed(this,750);}};
-    // Listen only for this live service instance. Dismissal must never start
-    // a service, change the selected mode or reconnect a stopped tunnel.
-    private final String dismissed="com.example.tgtunnel.PANEL_DISMISSED."+UUID.randomUUID();
+    private final String hide="com.example.tgtunnel.HIDE_PANEL."+UUID.randomUUID();
+    private PendingIntent hideAction(){
+        return PendingIntent.getBroadcast(this,21,new Intent(hide).setPackage(getPackageName()),PendingIntent.FLAG_IMMUTABLE);
+    }
     private final BroadcastReceiver panelReceiver=new BroadcastReceiver(){
         @Override public void onReceive(Context context,Intent intent){
-            if(!dismissed.equals(intent.getAction()))return;
-            ui.post(()->{
-                if(destroyed||stopping||shutdownQueued||!richNotification())return;
-                NotificationManager manager=getSystemService(NotificationManager.class);
-                if(!manager.areNotificationsEnabled())return;
-                NotificationChannel channel=manager.getNotificationChannel(CHANNEL);
-                if(channel==null||channel.getImportance()==NotificationManager.IMPORTANCE_NONE)return;
-                previous="";
-                refresh();
-            });
+            if(destroyed||stopping||shutdownQueued||!hide.equals(intent.getAction()))return;
+            visibility.hide(telegramRunning(),vpnReady);
+            refresh();
         }
     };
     @Override public void onCreate(){
         super.onCreate();
         getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(CHANNEL,"lanNet",NotificationManager.IMPORTANCE_LOW));
-        IntentFilter filter=new IntentFilter(dismissed);
+        getSystemService(NotificationManager.class).createNotificationChannel(
+            new NotificationChannel(BACKGROUND,"Фоновая служба",NotificationManager.IMPORTANCE_LOW));
+        IntentFilter filter=new IntentFilter(hide);
         if(Build.VERSION.SDK_INT>=33)registerReceiver(panelReceiver,filter,Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(panelReceiver,filter);
         ui.post(tick);
@@ -63,6 +81,7 @@ public final class TunnelService extends VpnService {
     static boolean telegramRunning(){return tgReady;}
     private void pollStatus(){
         if(stopping||destroyed||!polling.compareAndSet(false,true))return;
+        int sample=generation;
         statusWorker.execute(()->{
             try{
                 String address=Mobile.panelAddress(),json=Mobile.status();
@@ -71,6 +90,8 @@ public final class TunnelService extends VpnService {
                 String failure=vpnReady?Mobile.vpnHealth():"";String packets=vpnReady?Mobile.vpnPackets():"0 / 0";
                 ui.post(()->{
                     if(destroyed||stopping||shutdownQueued)return;
+                    if(sample!=generation)return;
+                    statusKnown=true;
                     panelURL=address;statusJSON=json;tgReady=tg;packetCounts=packets;
                     if(!failure.isEmpty()&&vpnReady&&!transition){
                         startupError=failure;vpnReady=false;
@@ -87,46 +108,40 @@ public final class TunnelService extends VpnService {
         return PendingIntent.getActivity(this,7,open,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
     }
     private boolean richNotification(){return getSharedPreferences("tunnel",MODE_PRIVATE).getBoolean("rich_notification",true);}
-    private Notification notification(){
+    private boolean panelHidden(){
+        boolean disabled=getSharedPreferences("tunnel",MODE_PRIVATE).getBoolean(HIDE_PANEL,false);
+        return visibility.hidden(disabled,telegramRunning(),vpnReady);
+    }
+    private Notification notification(boolean hidden){
         boolean tg=telegramRunning(),vpn=vpnReady;
         PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
-        final int green=0xffa2eacc,purple=0xffd1b3f6,muted=0xffa1adbf;
-        String tgStatus=(tg?"● ":"○ ")+"TG · "+(tg?"вкл.":"выкл.");
-        String vpnStatus=(vpn?"● ":"○ ")+"VPN · "+(vpn?"вкл.":"выкл.");
-        String status=tgStatus+"  •  "+vpnStatus;
-        String summary=busy?"Переключение…":!startupError.isEmpty()?"Ошибка · откройте приложение":tg||vpn?"Локальные службы работают":"Службы остановлены";
-        if(!richNotification()){
-            return serviceNotification().setContentTitle("lanNet").setContentText(status)
-                .setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE)
-                .setSmallIcon(R.drawable.ic_tunnel_notification).setContentIntent(open).setOngoing(true)
+        if(hidden){
+            releasePanelSession();
+            return new Notification.Builder(this,BACKGROUND).setContentTitle("lanNet")
+                .setContentText("Фоновая служба работает").setContentIntent(open)
+                .setSmallIcon(R.drawable.ic_tunnel_notification).setOngoing(true)
                 .setOnlyAlertOnce(true).setShowWhen(false).build();
         }
-        RemoteViews compact=new RemoteViews(getPackageName(),R.layout.notification_tunnel_compact);
-        RemoteViews expanded=new RemoteViews(getPackageName(),R.layout.notification_tunnel_expanded);
-        for(RemoteViews view:new RemoteViews[]{compact,expanded}){
-            view.setTextViewText(R.id.notif_tg,tgStatus);
-            view.setTextColor(R.id.notif_tg,tg?green:muted);
-            view.setTextViewText(R.id.notif_vpn,vpnStatus);
-            view.setTextColor(R.id.notif_vpn,vpn?purple:muted);
-        }
-        expanded.setTextViewText(R.id.notif_summary,summary);
-        expanded.setTextViewText(R.id.notif_tg_action,busy?"…":tg?"Стоп":"Старт");
-        expanded.setTextViewText(R.id.notif_vpn_action,busy?"…":vpn?"Стоп":"Старт");
-        expanded.setTextColor(R.id.notif_tg_action,busy?muted:green);
-        expanded.setTextColor(R.id.notif_vpn_action,busy?muted:purple);
-        expanded.setOnClickPendingIntent(R.id.notif_exit,command(EXIT,4));
-        if(!busy){
-            expanded.setOnClickPendingIntent(R.id.notif_tg_action,command(tg?STOP_TG:START_TG,tg?2:3));
-            expanded.setOnClickPendingIntent(R.id.notif_vpn_action,vpn?command(STOP_VPN,5):vpnStartIntent());
-        }
-        return serviceNotification().setContentTitle("lanNet")
-            .setContentText(status).setSubText(busy?"Переключение…":null)
-            .setStyle(new Notification.DecoratedCustomViewStyle())
-            .setDeleteIntent(PendingIntent.getBroadcast(this,21,new Intent(dismissed).setPackage(getPackageName()),PendingIntent.FLAG_IMMUTABLE))
-            .setCustomContentView(compact).setCustomBigContentView(expanded)
-            .setColor(vpn?purple:tg?green:muted).setShowWhen(false)
+        if(panelSession==null)panelSession=new MediaSession(this,"lanNet");
+        Notification.MediaStyle style=new Notification.MediaStyle().setMediaSession(panelSession.getSessionToken());
+        String status="TG · "+(tg?"вкл.":"выкл.")+"   •   VPN · "+(vpn?"вкл.":"выкл.");
+        Notification.Builder builder=serviceNotification().setContentTitle("lanNet")
+            .setContentText(status).setContentIntent(open)
+            .setSubText(busy?"Переключение…":!startupError.isEmpty()?"Ошибка · откройте приложение":null)
             .setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setSmallIcon(R.drawable.ic_tunnel_notification).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build();
+            .setSmallIcon(R.drawable.ic_tunnel_notification).setOngoing(true)
+            .setOnlyAlertOnce(true).setShowWhen(false).setColorized(false);
+        boolean rich=richNotification();
+        if(rich&&!busy){
+            builder.addAction(panelButton(R.drawable.ic_panel_tg,tg?"Остановить TG":"Запустить TG",
+                command(tg?STOP_TG:START_TG,tg?2:3)));
+            builder.addAction(panelButton(R.drawable.ic_panel_vpn,vpn?"Остановить VPN":"Запустить VPN",
+                vpn?command(STOP_VPN,5):vpnStartIntent()));
+            style.setShowActionsInCompactView(0,1);
+        }
+        builder.addAction(panelButton(R.drawable.ic_panel_hide,"Скрыть",hideAction()));
+        if(rich)builder.addAction(panelButton(R.drawable.ic_exit,"Выйти из lanNet",command(EXIT,4)));
+        return builder.setStyle(style).build();
     }
     private Notification.Builder serviceNotification(){
         Notification.Builder builder=new Notification.Builder(this,CHANNEL);
@@ -135,18 +150,41 @@ public final class TunnelService extends VpnService {
         }
         return builder;
     }
-    private Notification foregroundPanel(){
-        Notification n=notification();
+    private Notification foregroundPanel(boolean hidden){
+        Notification n=notification(hidden);
         n.flags |= Notification.FLAG_NO_CLEAR | Notification.FLAG_ONGOING_EVENT;
         return n;
     }
     private void refresh(){
         if(destroyed||stopping||shutdownQueued)return;
-        String next=telegramRunning()+":"+vpnReady+":"+busy+":"+startupError+":"+richNotification();
+        boolean hidden=panelHidden();
+        // Wait for a fresh post-command TG sample before demoting an idle service.
+        if(hidden&&statusKnown&&!busy&&!telegramRunning()&&!vpnReady){
+            releasePanelSession();
+            if(foregroundId!=0)stopForeground(STOP_FOREGROUND_REMOVE);
+            foregroundId=0;
+            previous="";
+            return;
+        }
+        String next=hidden+":"+telegramRunning()+":"+vpnReady+":"+busy+":"+startupError+":"+richNotification();
         NotificationManager manager=getSystemService(NotificationManager.class);
         if(next.equals(previous))return;
-        try{manager.notify(1,foregroundPanel());previous=next;}
+        try{
+            Notification panel=foregroundPanel(hidden);
+            // Different IDs let Android retire the old notification even if
+            // the user has disabled the destination channel.
+            int id=hidden?BACKGROUND_ID:PANEL_ID;
+            if(foregroundId!=id){
+                startForeground(id,panel);
+                foregroundId=id;
+            }else manager.notify(id,panel);
+            previous=next;
+        }
         catch(SecurityException denied){previous=next;}
+        catch(IllegalStateException backgroundStartDenied){
+            // A settings change may race the activity going into the background.
+            // Leave the state dirty for the next refresh.
+        }
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
         String action=intent==null?START:intent.getAction();
@@ -156,7 +194,11 @@ public final class TunnelService extends VpnService {
         }
         if(stopping||shutdownQueued)return START_NOT_STICKY;
         pending++;busy=true;transition=true;previous="";startupError="";
-        startForeground(1,foregroundPanel());
+        generation++;
+        statusKnown=false;
+        boolean hidden=panelHidden();
+        foregroundId=hidden?BACKGROUND_ID:PANEL_ID;
+        startForeground(foregroundId,foregroundPanel(hidden));
         worker.execute(()->{
             if(destroyed||stopping||shutdownQueued)return;
             String target="";
@@ -191,7 +233,7 @@ public final class TunnelService extends VpnService {
                 if(!stopCommand(action)&&"general".equals(target)){closeVPN();try{Mobile.stopProxyMode("general");}catch(Exception ignored){}}
                 startupError=e.getMessage()==null?"Ошибка запуска":e.getMessage();
             }
-            finally {ui.post(()->{if(!destroyed&&!stopping){pending=Math.max(0,pending-1);busy=pending>0;transition=busy;pollStatus();refresh();}});}
+            finally {ui.post(()->{if(!destroyed&&!stopping){pending=Math.max(0,pending-1);busy=pending>0;transition=busy;generation++;statusKnown=false;pollStatus();refresh();}});}
         });
         return START_NOT_STICKY;
     }
@@ -365,6 +407,7 @@ public final class TunnelService extends VpnService {
     @Override public void onDestroy(){
         destroyed=true;
         unregisterReceiver(panelReceiver);
+        releasePanelSession();
         shutdown(false);
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
